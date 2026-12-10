@@ -657,7 +657,10 @@ test("lists only this session's children, with attention flags", async () => {
 		assert.deepEqual(result.details.summaries.map((entry) => entry.subagent_id), [CHILD_ID, OTHER_CHILD_ID]);
 		assert.match(result.content[0]?.text ?? "", new RegExp(`${CHILD_ID} \\[idle\\] auth-review attention=finished`));
 		assert.equal(daemon.calls[0]?.args.includeArchived, false);
-		assert.equal(daemon.calls[0]?.args.sinceHours, 720);
+		assert.equal(daemon.calls[0]?.args.limit, 100);
+		assert.equal(daemon.calls[0]?.args.includeBackground, true);
+		assert.deepEqual(daemon.calls[0]?.args.labels, { "paseo.parent-agent-id": PARENT_ID });
+		assert.equal("sinceHours" in (daemon.calls[0]?.args ?? {}), false);
 
 		await tool(registeredTools(), "subagent_list")("call", { include_finished: true }, undefined, undefined, fakeContext());
 		assert.equal(daemon.calls[1]?.args.includeArchived, true);

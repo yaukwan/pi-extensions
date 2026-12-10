@@ -101,7 +101,7 @@ Limits: prompts up to 32 KiB, names up to 40 characters, answers and comments up
 Discovery is `list_agents` filtered by parent label, and `list_agents` is scoped by the daemon in ways worth knowing:
 
 - **Caller `cwd` scope.** Without an explicit `cwd`, the daemon returns only agents whose `cwd` is the caller's `cwd` or below. Children inherit the caller's `cwd`, so they are always in scope today; a child placed in another directory would not be. Worktree-isolated children (Phases) need an explicit `cwd` or a Paseo-side filter.
-- **200-row cap** (`limit` max 200) and a **30-day archived window** (`sinceHours` max 720). The client always asks for the maximum, but a very busy daemon can truncate the tail.
+- **100-row cap** (`limit` max 100; the daemon rejects a larger value). The client filters by the parent label on the daemon side (`labels`) and asks for the maximum, so the cap applies only to this session's children. It also passes `includeBackground: true`, so a child in a background workspace stays visible.
 - `get_agent_status` is unaffected: an id plus the parent label is always enough to read or stop a child, even one outside the list scope.
 
 ## Verification
