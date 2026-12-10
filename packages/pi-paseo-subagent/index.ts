@@ -14,9 +14,8 @@ const MAX_WAIT_MS = 300_000;
 const DEFAULT_WAIT_MS = 300_000;
 const DEFAULT_OUTPUT_LINES = 120;
 const MAX_OUTPUT_LINES = 2_000;
-/** Paseo caps `list_agents` at 200 rows and its archived window at 30 days. */
-const CHILD_LIST_LIMIT = 200;
-const ARCHIVED_WINDOW_HOURS = 24 * 30;
+/** Paseo caps `list_agents` at 100 rows. Filtering on the parent label keeps the cap to this session's children. */
+const CHILD_LIST_LIMIT = 100;
 const SESSION_LABEL_KEY = "pi-paseo-subagent";
 const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
 const ACTIVE_STATUSES = ["initializing", "running"];
@@ -333,7 +332,12 @@ async function findOwnedSnapshot(agentId: string, parentId: string, signal?: Abo
 async function listChildren(parentId: string, includeFinished: boolean, signal?: AbortSignal): Promise<SubagentSummary[]> {
 	const value = await paseoMcp.callTool<unknown>(
 		"list_agents",
-		{ includeArchived: includeFinished, sinceHours: ARCHIVED_WINDOW_HOURS, limit: CHILD_LIST_LIMIT },
+		{
+			includeArchived: includeFinished,
+			includeBackground: true,
+			labels: { [PARENT_AGENT_ID_LABEL]: parentId },
+			limit: CHILD_LIST_LIMIT,
+		},
 		{ callerAgentId: parentId, signal },
 	);
 	return parseChildren(value, parentId);
