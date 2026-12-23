@@ -14,7 +14,19 @@ Pi session (inside a Paseo agent)
 
 `mcp-client.ts` is the whole transport: endpoint and credential resolution, one `callTool`, and error mapping. `index.ts` holds the tool surface, value parsing, ownership checks, and the `/subagent` command.
 
-## Endpoint facts
+### Paseo 0.22 and later
+
+Paseo 0.22 moved the endpoint to `/_internal/mcp/agents` and accepts only a per-agent token there. A Pi session does not get that token, because Paseo registers its tools in the session itself. Each `subagent_*` tool therefore runs its Paseo calls through `ctx.executeTool` (`withSessionTools` in `mcp-client.ts`), and the HTTP path below stays for older daemons. The daemon binds those calls to the agent, so no credential is read or sent.
+
+Three schema changes came with it:
+
+- `list_agents` rows carry `agentId`, not `id`.
+- `create_agent` takes `subscribe`, not `notifyOnFinish`.
+- `send_agent_prompt` refuses `background` and `notifyOnFinish`.
+
+`currentArgs` follows the schema of the registered tool. Pi gives commands no `executeTool`, so `/subagent` still uses HTTP and fails on these versions.
+
+## Endpoint facts (HTTP, before Paseo 0.22)
 
 Verified against the running daemon unless marked otherwise.
 
@@ -101,7 +113,7 @@ Limits: prompts up to 32 KiB, names up to 40 characters, answers and comments up
 Discovery is `list_agents` filtered by parent label, and `list_agents` is scoped by the daemon in ways worth knowing:
 
 - **Caller `cwd` scope.** Without an explicit `cwd`, the daemon returns only agents whose `cwd` is the caller's `cwd` or below. Children inherit the caller's `cwd`, so they are always in scope today; a child placed in another directory would not be. Worktree-isolated children (Phases) need an explicit `cwd` or a Paseo-side filter.
-- **200-row cap** (`limit` max 200) and a **30-day archived window** (`sinceHours` max 720). The client always asks for the maximum, but a very busy daemon can truncate the tail.
+- **100-row cap** (`limit` max 100; the daemon rejects a larger value). The client filters by the parent label on the daemon side (`labels`) and asks for the maximum, so the cap applies only to this session's children. It also passes `includeBackground: true`, so a child in a background workspace stays visible.
 - `get_agent_status` is unaffected: an id plus the parent label is always enough to read or stop a child, even one outside the list scope.
 
 ## Verification

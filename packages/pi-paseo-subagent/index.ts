@@ -4,7 +4,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 
-import { paseoMcp } from "./mcp-client.ts";
+import { paseoMcp, withSessionTools } from "./mcp-client.ts";
 
 const MAX_PROMPT_BYTES = 32 * 1024;
 const MAX_NAME_LENGTH = 40;
@@ -14,9 +14,8 @@ const MAX_WAIT_MS = 300_000;
 const DEFAULT_WAIT_MS = 300_000;
 const DEFAULT_OUTPUT_LINES = 120;
 const MAX_OUTPUT_LINES = 2_000;
-/** Paseo caps `list_agents` at 200 rows and its archived window at 30 days. */
-const CHILD_LIST_LIMIT = 200;
-const ARCHIVED_WINDOW_HOURS = 24 * 30;
+/** Paseo caps `list_agents` at 100 rows. Filtering on the parent label keeps the cap to this session's children. */
+const CHILD_LIST_LIMIT = 100;
 const SESSION_LABEL_KEY = "pi-paseo-subagent";
 const PARENT_AGENT_ID_LABEL = "paseo.parent-agent-id";
 const ACTIVE_STATUSES = ["initializing", "running"];
@@ -227,7 +226,8 @@ export function parseChildren(value: unknown, parentId: string): SubagentSummary
 	const children: SubagentSummary[] = [];
 	for (const entry of agents) {
 		if (!isRecord(entry)) continue;
-		const id = asString(entry.id);
+		// Paseo 0.22 renamed the row's `id` to `agentId`.
+		const id = asString(entry.agentId) ?? asString(entry.id);
 		const labels = isRecord(entry.labels) ? entry.labels : {};
 		if (!id || asString(labels[PARENT_AGENT_ID_LABEL]) !== parentId) continue;
 		children.push({
@@ -333,7 +333,12 @@ async function findOwnedSnapshot(agentId: string, parentId: string, signal?: Abo
 async function listChildren(parentId: string, includeFinished: boolean, signal?: AbortSignal): Promise<SubagentSummary[]> {
 	const value = await paseoMcp.callTool<unknown>(
 		"list_agents",
-		{ includeArchived: includeFinished, sinceHours: ARCHIVED_WINDOW_HOURS, limit: CHILD_LIST_LIMIT },
+		{
+			includeArchived: includeFinished,
+			includeBackground: true,
+			labels: { [PARENT_AGENT_ID_LABEL]: parentId },
+			limit: CHILD_LIST_LIMIT,
+		},
 		{ callerAgentId: parentId, signal },
 	);
 	return parseChildren(value, parentId);
@@ -479,11 +484,18 @@ function renderSummary(result: { content: Array<{ type: string; text?: string }>
 }
 
 export default function piPaseoSubagentExtension(pi: ExtensionAPI): void {
+	const registerTool: ExtensionAPI["registerTool"] = (tool) => {
+		pi.registerTool({
+			...tool,
+			execute: (toolCallId, params, signal, onUpdate, ctx) =>
+				withSessionTools(ctx, () => tool.execute(toolCallId, params, signal, onUpdate, ctx)),
+		});
+	};
 	const trusted = (ctx: ExtensionContext): void => {
 		if (!ctx.isProjectTrusted()) fail("untrusted_project", "the current project must be trusted before it can delegate work");
 	};
 
-	pi.registerTool({
+	registerTool({
 		name: "subagent_run",
 		label: "Subagent Run",
 		description: "Start a delegated Paseo subagent in the caller's workspace and return its opaque id. Omit profile to inherit this session's model; subagent_presets lists the profile names and ids.",
@@ -542,7 +554,7 @@ export default function piPaseoSubagentExtension(pi: ExtensionAPI): void {
 		renderResult(result, _options, theme) { return renderSummary(result, theme); },
 	});
 
-	pi.registerTool({
+	registerTool({
 		name: "subagent_list",
 		label: "Subagent List",
 		description: "List delegated Paseo subagents of this session, including state and attention flags.",
@@ -560,7 +572,7 @@ export default function piPaseoSubagentExtension(pi: ExtensionAPI): void {
 		renderResult(result, _options, theme) { return renderSummary(result, theme); },
 	});
 
-	pi.registerTool({
+	registerTool({
 		name: "subagent_read",
 		label: "Subagent Read",
 		description: "Read a delegated Paseo subagent's activity, optionally waiting for it to settle first. An archived subagent returns a status line instead of its transcript.",
@@ -591,7 +603,7 @@ export default function piPaseoSubagentExtension(pi: ExtensionAPI): void {
 		renderResult(result, _options, theme) { return renderSummary(result, theme); },
 	});
 
-	pi.registerTool({
+	registerTool({
 		name: "subagent_wait",
 		label: "Subagent Wait",
 		description: "Wait for one or more Paseo subagents to settle, then return their state and attention flags. Settled content arrives through Paseo's finish notification, so transcripts are not fetched unless include_activity is set. A subagent blocked on a permission request settles immediately with a note.",
@@ -646,7 +658,7 @@ export default function piPaseoSubagentExtension(pi: ExtensionAPI): void {
 		renderResult(result, _options, theme) { return renderSummary(result, theme); },
 	});
 
-	pi.registerTool({
+	registerTool({
 		name: "subagent_stop",
 		label: "Subagent Stop",
 		description: "Interrupt a Paseo subagent, or terminate it by archiving it out of the parent's subagent track.",
@@ -675,7 +687,7 @@ export default function piPaseoSubagentExtension(pi: ExtensionAPI): void {
 		renderResult(result, _options, theme) { return renderSummary(result, theme); },
 	});
 
-	pi.registerTool({
+	registerTool({
 		name: "subagent_send",
 		label: "Subagent Send",
 		description: "Send a follow-up task to an existing subagent. The daemon steers or replaces the child's current run and the finish notification delivers the result, so do not poll. Sending to an archived subagent resumes it.",
@@ -709,7 +721,7 @@ export default function piPaseoSubagentExtension(pi: ExtensionAPI): void {
 		renderResult(result, _options, theme) { return renderSummary(result, theme); },
 	});
 
-	pi.registerTool({
+	registerTool({
 		name: "subagent_permit",
 		label: "Subagent Permit",
 		description: "List pending permission requests of this session's subagents, or answer one. Omit request_id to list. Answering requires subagent_id, request_id, and decision; a question request needs answer (allow) or comment (deny). Never auto-approves.",
@@ -759,7 +771,7 @@ export default function piPaseoSubagentExtension(pi: ExtensionAPI): void {
 		renderResult(result, _options, theme) { return renderSummary(result, theme); },
 	});
 
-	pi.registerTool({
+	registerTool({
 		name: "subagent_presets",
 		label: "Subagent Presets",
 		description: "List Paseo agent profiles with ready-to-use profile values for subagent_run and selection notes.",

@@ -1,9 +1,14 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 /**
- * Minimal, stateless client for Paseo's agent MCP endpoint
+ * Client for Paseo's agent tools. Paseo registers them in each Pi session it runs, bound to that agent, so a
+ * tool call goes through those first (`withSessionTools`). Paseo 0.22 closed the HTTP route below to callers
+ * without a per-agent token, which Pi sessions do not get; it stays as the path for older daemons.
+ *
+ * HTTP: minimal, stateless client for Paseo's agent MCP endpoint
  * (`POST /mcp/agents?callerAgentId=<agentId>`, streamable HTTP).
  *
  * The endpoint needs no `initialize` handshake and keeps no session: one POST per
@@ -147,6 +152,54 @@ export interface PaseoMcpClient {
 	callTool<T>(name: string, args?: Record<string, unknown>, options?: ToolCallOptions): Promise<T>;
 }
 
+/** The part of Pi's tool context that runs another tool of the same session. */
+export interface SessionTools {
+	readonly tools: readonly { name: string; parameters?: unknown }[];
+	executeTool(name: string, args: unknown, options?: { signal?: AbortSignal }): Promise<{
+		isError: boolean;
+		result: { content?: unknown; structuredContent?: unknown };
+	}>;
+}
+
+const sessionTools = new AsyncLocalStorage<SessionTools | undefined>();
+
+function canExecuteTools(ctx: unknown): ctx is SessionTools {
+	return isRecord(ctx) && typeof ctx.executeTool === "function" && Array.isArray(ctx.tools);
+}
+
+/** Runs `fn` with its `callTool` calls routed to the Paseo tools of the session that `ctx` belongs to. */
+export function withSessionTools<T>(ctx: unknown, fn: () => T): T {
+	return sessionTools.run(canExecuteTools(ctx) ? ctx : undefined, fn);
+}
+
+function sessionToolsFor(name: string): SessionTools | undefined {
+	const session = sessionTools.getStore();
+	return session?.tools.some((tool) => tool.name === name) ? session : undefined;
+}
+
+/**
+ * Paseo 0.22 refuses unknown keys. It renamed `notifyOnFinish` to `subscribe` on `create_agent`, and dropped
+ * `notifyOnFinish` and `background` from `send_agent_prompt`. Follow the schema of the tool in this session.
+ */
+function currentArgs(session: SessionTools, name: string, args: Record<string, unknown>): Record<string, unknown> {
+	const parameters = session.tools.find((tool) => tool.name === name)?.parameters;
+	const properties = isRecord(parameters) && isRecord(parameters.properties) ? parameters.properties : undefined;
+	if (!properties) return args;
+	const current = { ...args };
+	if ("notifyOnFinish" in args && "subscribe" in properties) current.subscribe = args.notifyOnFinish;
+	for (const key of ["notifyOnFinish", "background"]) {
+		if (!(key in properties)) delete current[key];
+	}
+	return current;
+}
+
+async function callSessionTool<T>(session: SessionTools, name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<T> {
+	const { isError, result } = await session.executeTool(name, currentArgs(session, name, args), signal ? { signal } : {});
+	if (isError) fail("paseo_tool_failed", `${name}: ${resultText(result)}`);
+	if (!isRecord(result.structuredContent)) fail("paseo_invalid_output", `${name}: Paseo returned no structured content`);
+	return result.structuredContent as T;
+}
+
 let nextRequestId = 0;
 
 async function callTool<T>(
@@ -154,6 +207,9 @@ async function callTool<T>(
 	args?: Record<string, unknown>,
 	options: ToolCallOptions = {},
 ): Promise<T> {
+	const session = sessionToolsFor(name);
+	if (session) return callSessionTool<T>(session, name, args ?? {}, options.signal);
+
 	const target = await resolveMcpTarget();
 	const url = buildMcpUrl(target, options.callerAgentId);
 	const timeout = AbortSignal.timeout(options.timeoutMs ?? TOOL_CALL_TIMEOUT_MS);
@@ -183,6 +239,9 @@ async function callTool<T>(
 
 	if (response.status === 401 || response.status === 403) {
 		fail("paseo_auth_required", "the Paseo daemon rejected this request. Set PASEO_PASSWORD to the daemon password.");
+	}
+	if (response.status === 404) {
+		fail("paseo_tools_unavailable", `${url} does not exist (Paseo 0.22 and later), and this call cannot reach Paseo's tools in the session. Turn on Paseo tools for agents and use the subagent_* tools: the /subagent command cannot call them.`);
 	}
 	if (!response.ok) {
 		fail("paseo_request_failed", `HTTP ${response.status} from ${url}`);

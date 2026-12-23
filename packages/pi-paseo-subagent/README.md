@@ -16,7 +16,7 @@ pi -e npm:pi-paseo-subagent
 
 Requirements:
 
-- A running Paseo daemon (this extension talks to its agent MCP endpoint over HTTP; no `paseo` binary is needed).
+- A running Paseo daemon. On Paseo 0.22 and later, turn on Paseo tools for agents: this extension calls the tools that Paseo registers in the session. On older versions it uses the agent MCP endpoint over HTTP. No `paseo` binary is needed.
 - The Pi session runs **inside a Paseo agent**, so children attach to it as subagents. A session outside Paseo is refused with `paseo_agent_context_missing`.
 - The current project is trusted.
 
@@ -108,6 +108,8 @@ An archived subagent's transcript is not returned by `subagent_read` or `subagen
 | Permissions | Not surfaced | Listed and answered through `subagent_permit` |
 
 ## Environment
+
+The first four variables apply only to the HTTP path for Paseo versions before 0.22. The `/subagent` command always uses that path, so it does not work on Paseo 0.22 and later.
 
 | Variable | Purpose |
 | --- | --- |

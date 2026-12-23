@@ -657,7 +657,10 @@ test("lists only this session's children, with attention flags", async () => {
 		assert.deepEqual(result.details.summaries.map((entry) => entry.subagent_id), [CHILD_ID, OTHER_CHILD_ID]);
 		assert.match(result.content[0]?.text ?? "", new RegExp(`${CHILD_ID} \\[idle\\] auth-review attention=finished`));
 		assert.equal(daemon.calls[0]?.args.includeArchived, false);
-		assert.equal(daemon.calls[0]?.args.sinceHours, 720);
+		assert.equal(daemon.calls[0]?.args.limit, 100);
+		assert.equal(daemon.calls[0]?.args.includeBackground, true);
+		assert.deepEqual(daemon.calls[0]?.args.labels, { "paseo.parent-agent-id": PARENT_ID });
+		assert.equal("sinceHours" in (daemon.calls[0]?.args ?? {}), false);
 
 		await tool(registeredTools(), "subagent_list")("call", { include_finished: true }, undefined, undefined, fakeContext());
 		assert.equal(daemon.calls[1]?.args.includeArchived, true);
@@ -926,5 +929,84 @@ test("reports an empty profile list", async () => {
 	await withFakeDaemon(daemon, async () => {
 		const result = await tool(registeredTools(), "subagent_presets")("call", {}, undefined, undefined, fakeContext()) as { content: Array<{ text: string }> };
 		assert.match(result.content[0]?.text ?? "", /No agent profiles are configured/);
+	});
+});
+
+// --- session tools (Paseo 0.22) ---------------------------------------------
+
+/** A tool context whose session holds Paseo's own tools, with HTTP closed as on Paseo 0.22. */
+function sessionContext(respond: (name: string, args: Record<string, unknown>) => { isError?: boolean; result: Record<string, unknown> }, calls: Array<{ name: string; args: unknown }>): never {
+	return fakeContext({
+		tools: ["create_agent", "get_agent_status", "list_agents", "send_agent_prompt"].map((name) => ({
+			name,
+			parameters: { properties: name === "create_agent" ? { initialPrompt: {}, subscribe: {} } : { agentId: {}, prompt: {} } },
+		})),
+		executeTool: async (name: string, args: Record<string, unknown>) => {
+			calls.push({ name, args });
+			return { isError: false, ...respond(name, args) };
+		},
+	});
+}
+
+async function withoutHttp(run: () => Promise<void>): Promise<void> {
+	const originalFetch = globalThis.fetch;
+	const originalAgent = process.env.PASEO_AGENT_ID;
+	process.env.PASEO_AGENT_ID = PARENT_ID;
+	globalThis.fetch = (async () => ({ ok: false, status: 404, text: async () => "" }) as Response) as typeof fetch;
+	try {
+		await run();
+	} finally {
+		globalThis.fetch = originalFetch;
+		if (originalAgent === undefined) delete process.env.PASEO_AGENT_ID;
+		else process.env.PASEO_AGENT_ID = originalAgent;
+	}
+}
+
+test("runs through the session's Paseo tools when it has them", async () => {
+	await withoutHttp(async () => {
+		const calls: Array<{ name: string; args: unknown }> = [];
+		const { id, ...row } = childRow();
+		const ctx = sessionContext((name) => ({
+			result: { content: [], structuredContent: name === "list_agents" ? { agents: [{ ...row, agentId: id }] } : {} },
+		}), calls);
+		const listed = await tool(registeredTools(), "subagent_list")("call", {}, undefined, undefined, ctx) as { content: Array<{ text: string }> };
+		assert.deepEqual(calls.map((call) => call.name), ["list_agents"]);
+		assert.match(listed.content[0]!.text, new RegExp(CHILD_ID));
+	});
+});
+
+test("reports a failed session tool, and a 404 without session tools", async () => {
+	await withoutHttp(async () => {
+		const failing = sessionContext(() => ({ isError: true, result: { content: [{ type: "text", text: "limit too large" }] } }), []);
+		const list = tool(registeredTools(), "subagent_list");
+		await assert.rejects(() => list("call", {}, undefined, undefined, failing), /paseo_tool_failed: list_agents: limit too large/);
+		await assert.rejects(() => list("call", {}, undefined, undefined, fakeContext()), /paseo_tools_unavailable/);
+	});
+});
+
+test("asks for the finish notification with the option that this Paseo knows", async () => {
+	await withoutHttp(async () => {
+		const calls: Array<{ name: string; args: unknown }> = [];
+		const responses: Record<string, unknown> = {
+			get_agent_status: { status: "running", snapshot: PARENT_SNAPSHOT },
+			list_agents: { agents: [] },
+			create_agent: { agentId: CHILD_ID },
+		};
+		const ctx = sessionContext((name) => ({ result: { content: [], structuredContent: responses[name] } }), calls);
+		await tool(registeredTools(), "subagent_run")("call", { prompt: "check the parser", name: "parser" }, undefined, undefined, ctx);
+		const args = calls.find((call) => call.name === "create_agent")?.args as Record<string, unknown>;
+		assert.equal(args.subscribe, true);
+		assert.equal("notifyOnFinish" in args, false);
+	});
+});
+
+test("leaves out the follow-up options that this Paseo dropped", async () => {
+	await withoutHttp(async () => {
+		const calls: Array<{ name: string; args: unknown }> = [];
+		const ctx = sessionContext((name) => ({
+			result: { content: [], structuredContent: name === "get_agent_status" ? { status: "idle", snapshot: childSnapshot() } : { success: true } },
+		}), calls);
+		await tool(registeredTools(), "subagent_send")("call", { subagent_id: CHILD_ID, prompt: "now check the parser" }, undefined, undefined, ctx);
+		assert.deepEqual(calls.at(-1), { name: "send_agent_prompt", args: { agentId: CHILD_ID, prompt: "now check the parser" } });
 	});
 });
